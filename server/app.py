@@ -7,14 +7,16 @@ from fastapi import FastAPI, Depends, Header, HTTPException, UploadFile, Form, R
 from PIL import Image
 
 KEY = os.environ["QUEUE_KEY"]
-OWNER = int(os.environ["OWNER_ID"])
+FIXED_OWNER = int(os.environ["OWNER_ID"])
+PAIR_CODE = os.getenv("PAIR_CODE", "")
 ACCOUNT = os.environ["IG_ACCOUNT"]
 TOKEN = os.environ["BOT_TOKEN"]
 DB = os.getenv("DB_PATH", "queue.db")
 if (
     len(KEY) < 32
     or not KEY.isascii()
-    or OWNER <= 0
+    or FIXED_OWNER < 0
+    or (not FIXED_OWNER and not re.fullmatch(r"[A-Za-z0-9_-]{15,64}", PAIR_CODE))
     or not TOKEN
     or not re.fullmatch(r"[a-zA-Z0-9._]{1,30}", ACCOUNT)
 ):
@@ -35,6 +37,7 @@ def tx():
 
 with tx() as db:
     db.executescript("""
+    CREATE TABLE IF NOT EXISTS binding(id INTEGER PRIMARY KEY CHECK(id=1), owner INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS posts(
       id INTEGER PRIMARY KEY, slug TEXT, rev INTEGER, account TEXT, caption TEXT,
       state TEXT, feedback TEXT DEFAULT '', result TEXT DEFAULT '', UNIQUE(slug,rev));
@@ -42,6 +45,14 @@ with tx() as db:
     CREATE TABLE IF NOT EXISTS cursor_tg(id INTEGER PRIMARY KEY, offset INTEGER);
     INSERT OR IGNORE INTO cursor_tg VALUES(1,0);
     """)
+
+
+def owner():
+    if FIXED_OWNER:
+        return FIXED_OWNER
+    with tx() as db:
+        row = db.execute("SELECT owner FROM binding WHERE id=1").fetchone()
+        return row[0] if row else None
 
 
 def authenticate(authorization: str = Header(default="")):
@@ -91,6 +102,9 @@ def upload(
         or not 2 <= len(slides or []) <= 10
     ):
         raise HTTPException(422, "Check slug, caption and number of slides")
+    recipient = owner()
+    if not recipient:
+        raise HTTPException(503, "Waiting for Telegram pairing")
     contents = []
     for i, f in enumerate(slides, 1):
         data = f.file.read(9_000_001)
@@ -134,7 +148,9 @@ def upload(
         files = {
             f"s{i}": (f"{i + 1:02}.png", b, "image/png") for i, b in enumerate(contents)
         }
-        telegram("sendMediaGroup", files=files, chat_id=OWNER, media=json.dumps(media))
+        telegram(
+            "sendMediaGroup", files=files, chat_id=recipient, media=json.dumps(media)
+        )
         keys = [
             [dict(text=label, callback_data=f"{action}:{pid}")]
             for action, label in [
@@ -145,7 +161,7 @@ def upload(
         ]
         telegram(
             "sendMessage",
-            chat_id=OWNER,
+            chat_id=recipient,
             text=f"@{ACCOUNT} · {slug} · v{rev} · #{pid}\n\n{caption}",
             reply_markup=json.dumps(dict(inline_keyboard=keys)),
         )
@@ -204,6 +220,7 @@ def finish(pid: int, link: str = Form(default="")):
         r"https://(www\.)?instagram\.com/p/[A-Za-z0-9_-]+/?", link
     ):
         raise HTTPException(422)
+    recipient = owner()
     state = "published" if link else "unknown"
     with tx() as db:
         if not transition(db, pid, "publishing", state, result=link):
@@ -211,7 +228,7 @@ def finish(pid: int, link: str = Form(default="")):
     try:
         telegram(
             "sendMessage",
-            chat_id=OWNER,
+            chat_id=recipient,
             text=f"#{pid} " + (link or "Требуется проверка. Не повторять публикацию."),
         )
         notified = True
@@ -224,7 +241,40 @@ def handle(update):
     cb = update.get("callback_query", {})
     msg = cb.get("message", {}) if cb else update.get("message", {})
     sender = (cb or msg).get("from", {}).get("id")
-    if sender != OWNER or msg.get("chat", {}).get("id") != OWNER:
+    chat = msg.get("chat", {})
+    if not sender or sender != chat.get("id"):
+        return
+    recipient = owner()
+    if not recipient:
+        if (
+            cb
+            or chat.get("type") != "private"
+            or not secrets.compare_digest(
+                msg.get("text", "").strip().encode(), ("/start " + PAIR_CODE).encode()
+            )
+        ):
+            return
+        with tx() as db:
+            if not db.execute(
+                "INSERT OR IGNORE INTO binding VALUES(1,?)", (sender,)
+            ).rowcount:
+                return
+        telegram(
+            "sendMessage",
+            chat_id=sender,
+            text="Telegram подключён к Dot Carousel. Публикация требует одобрения каждой версии.",
+        )
+        return
+    if sender != recipient:
+        return
+    if not cb and msg.get("text", "").split(" ", 1)[0] in ("/start", "/status"):
+        enabled = os.getenv("ENABLE_CLAIM") == "1"
+        telegram(
+            "sendMessage",
+            chat_id=sender,
+            text="Dot Carousel подключён. Выдача постов "
+            + ("включена." if enabled else "выключена."),
+        )
         return
     if cb:
         match = re.fullmatch(r"(ok|edit|no):([0-9]{1,18})", cb.get("data", ""))
@@ -243,7 +293,7 @@ def handle(update):
             telegram("answerCallbackQuery", callback_query_id=cb["id"], text=text)
         except Exception:
             print("Callback acknowledgement failed", flush=True)
-        telegram("sendMessage", chat_id=OWNER, text=f"#{num} {text}")
+        telegram("sendMessage", chat_id=recipient, text=f"#{num} {text}")
     else:
         match = re.fullmatch(r"/edit ([0-9]{1,18}) (.+)", msg.get("text", ""), re.S)
         if match:
@@ -252,7 +302,7 @@ def handle(update):
                 changed = transition(db, int(num), "changes", "changes", feedback=note)
             telegram(
                 "sendMessage",
-                chat_id=OWNER,
+                chat_id=recipient,
                 text="Правки сохранены" if changed else "Версия неактивна",
             )
 

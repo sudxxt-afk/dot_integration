@@ -121,3 +121,29 @@ assert c.post(
 ).json() == {"state": "published", "notified": False}
 assert c.post("/posts/6/claim").status_code == 409
 print("OK: rejection, Telegram failures, no repeat")
+
+app.telegram = mock
+app.FIXED_OWNER = 0
+app.PAIR_CODE = "test-code-for-offline"
+assert send(1).status_code == 503
+
+
+def start(user, code, kind="private"):
+    app.handle(
+        {
+            "message": {
+                "from": {"id": user},
+                "chat": {"id": user, "type": kind},
+                "text": "/start " + code,
+            }
+        }
+    )
+
+
+start(555, "wrong")
+start(555, app.PAIR_CODE, "group")
+assert not app.owner()
+start(123, app.PAIR_CODE)
+start(555, app.PAIR_CODE)
+assert app.owner() == 123
+print("OK: private pairing, no takeover")
