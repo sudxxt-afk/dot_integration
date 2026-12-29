@@ -1,0 +1,16 @@
+name: Offline queue checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r server/requirements.txt
+      - run: python server/test_queue.py skills/engraving-art/assets/assistant.png skills/engraving-art/assets/diagram.png
+      - run: docker compose -f server/compose.yaml --env-file server/.env.example config --no-env-resolution -q
+      - run: cd skills && zip -qr ../Dot-Carousel.zip . && unzip -t ../Dot-Carousel.zip

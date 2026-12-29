@@ -1,0 +1,40 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><title>Макеты карусели</title>
+<style>
+@font-face{font-family:Head;src:url(fonts/Cantarell-ExtraBold.otf)}
+@font-face{font-family:Accent;src:url(fonts/LiberationSerif-Italic.ttf)}
+@font-face{font-family:Mono;src:url(fonts/JetBrainsMono-Regular.otf)}
+*{box-sizing:border-box;margin:0;font-weight:normal}
+body{background:#aaa;color:#211e19}
+section{position:relative;width:1080px;height:1350px;background:#f6f1e7;isolation:isolate;overflow:hidden}
+section:before{content:"";position:absolute;inset:0;z-index:-1;opacity:.055;background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='170' height='170'%3E%3Cfilter id='n'%3E%3CfeTurbulence baseFrequency='.8' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Cpath fill='%23000' filter='url(%23n)' d='M0 0h170v170H0z'/%3E%3C/svg%3E")}
+header,footer,h1,main{position:absolute;left:64px;right:64px}
+header,footer{font:30px Mono;display:flex;justify-content:space-between;align-items:center;white-space:nowrap}
+header{height:117px;top:0;border-bottom:2px solid;padding-top:20px}
+footer{bottom:0;height:140px;border-top:2px solid}
+h1{top:146px;height:252px;font:106px/1.08 Head}
+em{display:block;color:#d82e13;font:100px/1.1 Accent}
+main{top:423px;bottom:166px;display:flex;gap:64px}
+img{width:100%;height:100%;object-fit:contain;mix-blend-mode:multiply}
+.steps img{width:405px}
+article{flex:1;min-width:0;display:grid;grid-template-rows:repeat(3,1fr);gap:18px}
+aside{min-height:0;border-top:2px solid;position:relative;padding-top:16px;font:40px/1.13 Accent}
+strong{display:block;font:46px/1.15 Head;margin-bottom:10px}
+aside:before{content:"";position:absolute;top:-2px;right:100%;width:var(--reach,72px);height:2px;background:#211e19;transform-origin:right;transform:rotate(var(--angle,-30deg))}
+aside:after{content:"";position:absolute;top:-9px;right:100%;margin-right:-8px;width:16px;height:16px;background:#ed4124;border-radius:50%;transform:translate(calc(-1 * var(--reach,72px) * cos(var(--angle,-30deg))),calc(-1 * var(--reach,72px) * sin(var(--angle,-30deg))))}
+</style>
+<section>
+<header>РУБРИКА <span>01 / 02</span></header>
+<h1>Заголовок<em>Акцентная строка</em></h1>
+<main><img alt=""></main>
+<footer>Контекст примера<span style="color:#d82e13">→</span></footer>
+</section>
+<section>
+<header>РУБРИКА <span>02 / 02</span></header>
+<h1>Принцип работы<em>Подзаголовок</em></h1>
+<main class="steps"><img alt=""><article>
+<aside><strong>Первый шаг</strong>Входные данные</aside>
+<aside><strong>Второй шаг</strong>Действие системы</aside>
+<aside><strong>Третий шаг</strong>Результат для читателя</aside>
+</article></main>
+<footer>Условие или ограничение</footer>
+</section></html>

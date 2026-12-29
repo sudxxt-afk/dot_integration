@@ -1,0 +1,15 @@
+services:
+  api:
+    build: .
+    env_file: .env
+    ports: ["127.0.0.1:8080:8080"]
+    volumes: ["queue:/data"]
+    restart: unless-stopped
+  bot:
+    build: .
+    env_file: .env
+    command: ["python","app.py"]
+    volumes: ["queue:/data"]
+    restart: unless-stopped
+volumes:
+  queue:
