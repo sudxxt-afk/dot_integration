@@ -37,6 +37,7 @@ def tx():
 
 with tx() as db:
     db.executescript("""
+    CREATE TABLE IF NOT EXISTS dialog(id INTEGER PRIMARY KEY,target INTEGER);
     CREATE TABLE IF NOT EXISTS binding(id INTEGER PRIMARY KEY CHECK(id=1), owner INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS posts(
       id INTEGER PRIMARY KEY, slug TEXT, rev INTEGER, account TEXT, caption TEXT,
@@ -151,19 +152,11 @@ def upload(
         telegram(
             "sendMediaGroup", files=files, chat_id=recipient, media=json.dumps(media)
         )
-        keys = [
-            [dict(text=label, callback_data=f"{action}:{pid}")]
-            for action, label in [
-                ("ok", "Одобрить"),
-                ("edit", "Доработать"),
-                ("no", "Отклонить"),
-            ]
-        ]
         telegram(
             "sendMessage",
             chat_id=recipient,
-            text=f"@{ACCOUNT} · {slug} · v{rev} · #{pid}\n\n{caption}",
-            reply_markup=json.dumps(dict(inline_keyboard=keys)),
+            text=f"{display_account()} · {slug} · v{rev} · #{pid}\n\n{caption}",
+            reply_markup=options(pid),
         )
     except Exception:
         with tx() as db:
@@ -237,20 +230,143 @@ def finish(pid: int, link: str = Form(default="")):
     return dict(state=state, notified=notified)
 
 
+REVIEW = "📝 На проверке"
+READY = "✅ Одобрено"
+CHANGES = "✏️ На доработке"
+INFO = "⚙️ Статус"
+IMPORT = "📥 Загрузить ZIP"
+CANCEL = "↩️ В меню"
+FILTER = {REVIEW: "review", READY: "approved", CHANGES: "changes"}
+
+
+def menu(text="Выберите действие"):
+    keyboard = [[REVIEW, READY], [CHANGES, IMPORT], [INFO, CANCEL]]
+    telegram(
+        "sendMessage",
+        chat_id=owner(),
+        text=text,
+        reply_markup=json.dumps(
+            dict(keyboard=keyboard, resize_keyboard=True, is_persistent=True)
+        ),
+    )
+
+
+def display_account():
+    return "Черновик" if ACCOUNT == "preview_only" else "@" + ACCOUNT
+
+
+def options(pid):
+    return json.dumps(
+        {
+            "inline_keyboard": [
+                [{"text": label, "callback_data": f"{key}:{pid}"}]
+                for key, label in (
+                    ("ok", "✅ Одобрить"),
+                    ("edit", "✏️ Доработать"),
+                    ("no", "❌ Отклонить"),
+                )
+            ]
+        }
+    )
+
+
+def pending(pid=None):
+    with tx() as db:
+        if pid is not None:
+            db.execute("INSERT OR REPLACE INTO dialog VALUES(1,?)", (pid,))
+        row = db.execute("SELECT target FROM dialog WHERE id=1").fetchone()
+        return row[0] if row else 0
+
+
+def preview(pid):
+    with tx() as db:
+        row = db.execute(
+            "SELECT * FROM posts WHERE account=? AND id=?", (ACCOUNT, pid)
+        ).fetchone()
+        if not row or row["state"] not in FILTER.values():
+            return menu("Эта версия уже неактивна.")
+        files = [
+            x[0]
+            for x in db.execute(
+                "SELECT data FROM slides WHERE post=? ORDER BY pos", (pid,)
+            )
+        ]
+    media = [dict(type="photo", media=f"attach://s{i}") for i in range(len(files))]
+    telegram(
+        "sendMediaGroup",
+        chat_id=owner(),
+        media=json.dumps(media),
+        files={
+            f"s{i}": (f"{i + 1:02}.png", b, "image/png") for i, b in enumerate(files)
+        },
+    )
+    extra = {"reply_markup": options(pid)} if row["state"] == "review" else {}
+    if row["state"] == "changes":
+        extra = {
+            "reply_markup": json.dumps(
+                {
+                    "inline_keyboard": [
+                        [dict(text="Написать замечания", callback_data=f"note:{pid}")]
+                    ]
+                }
+            )
+        }
+    telegram(
+        "sendMessage",
+        chat_id=owner(),
+        text=f"#{pid} · {row['slug']} · v{row['rev']}\n\n{row['caption']}",
+        **extra,
+    )
+
+
+def import_zip(data):
+    import zipfile, hashlib
+    from starlette.datastructures import UploadFile as LocalFile
+
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        names = z.namelist()
+        if (
+            len(names) > 50
+            or len(set(names)) != len(names)
+            or sum(x.file_size for x in z.infolist()) > 65000000
+        ):
+            raise ValueError()
+        images = sorted(
+            n
+            for n in names
+            if n.lower().endswith(".png") and "preview" not in n.lower()
+        )
+        if (
+            images != [f"{i + 1:02}.png" for i in range(len(images))]
+            or not 2 <= len(images) <= 10
+        ):
+            raise ValueError()
+        if z.getinfo("caption.txt").file_size > 15000:
+            raise ValueError()
+        caption = z.read("caption.txt").decode("utf-8-sig").strip()
+        files = [LocalFile(io.BytesIO(z.read(n)), filename=n) for n in images]
+    return upload("dot-" + hashlib.sha256(data).hexdigest()[:16], 1, caption, files)
+
+
 def handle(update):
     cb = update.get("callback_query", {})
     msg = cb.get("message", {}) if cb else update.get("message", {})
     sender = (cb or msg).get("from", {}).get("id")
     chat = msg.get("chat", {})
-    if not sender or sender != chat.get("id"):
+    if (
+        not sender
+        or sender != chat.get("id")
+        or chat.get("type", "private") != "private"
+    ):
         return
     recipient = owner()
+    text = msg.get("text", "").strip()
     if not recipient:
         if (
             cb
             or chat.get("type") != "private"
             or not secrets.compare_digest(
-                msg.get("text", "").strip().encode(), ("/start " + PAIR_CODE).encode()
+                text.removeprefix("/start ").encode(), PAIR_CODE.encode()
             )
         ):
             return
@@ -259,52 +375,112 @@ def handle(update):
                 "INSERT OR IGNORE INTO binding VALUES(1,?)", (sender,)
             ).rowcount:
                 return
-        telegram(
-            "sendMessage",
-            chat_id=sender,
-            text="Telegram подключён к Dot Carousel. Публикация требует одобрения каждой версии.",
+        return menu(
+            "Telegram подключён к Dot Carousel. Подтверждайте каждую версию отдельно."
         )
-        return
     if sender != recipient:
         return
-    if not cb and msg.get("text", "").split(" ", 1)[0] in ("/start", "/status"):
-        enabled = os.getenv("ENABLE_CLAIM") == "1"
-        telegram(
-            "sendMessage",
-            chat_id=sender,
-            text="Dot Carousel подключён. Выдача постов "
-            + ("включена." if enabled else "выключена."),
-        )
-        return
     if cb:
-        match = re.fullmatch(r"(ok|edit|no):([0-9]{1,18})", cb.get("data", ""))
+        match = re.fullmatch(
+            r"(ok|edit|no|view|note):([0-9]{1,18})", cb.get("data", "")
+        )
         if not match:
             return
         action, num = match.groups()
-        state, text = {
-            "ok": ("approved", "Одобрено"),
-            "no": ("rejected", "Отклонено"),
-            "edit": ("changes", f"Отправьте /edit {num} текст правок"),
+        pid = int(num)
+        try:
+            telegram("answerCallbackQuery", callback_query_id=cb["id"])
+        except Exception:
+            pass
+        if action == "view":
+            return preview(pid)
+        state, notice = {
+            "ok": ("approved", "Версия одобрена"),
+            "no": ("rejected", "Версия отклонена"),
+            "edit": ("changes", "Напишите замечания следующим сообщением."),
+            "note": ("changes", "Напишите замечания следующим сообщением."),
         }[action]
         with tx() as db:
-            if not transition(db, int(num), "review", state):
-                text = "Кнопка уже неактивна"
-        try:
-            telegram("answerCallbackQuery", callback_query_id=cb["id"], text=text)
-        except Exception:
-            print("Callback acknowledgement failed", flush=True)
-        telegram("sendMessage", chat_id=recipient, text=f"#{num} {text}")
-    else:
-        match = re.fullmatch(r"/edit ([0-9]{1,18}) (.+)", msg.get("text", ""), re.S)
-        if match:
-            num, note = match.groups()
-            with tx() as db:
-                changed = transition(db, int(num), "changes", "changes", feedback=note)
-            telegram(
-                "sendMessage",
-                chat_id=recipient,
-                text="Правки сохранены" if changed else "Версия неактивна",
+            changed = transition(
+                db, pid, "changes" if action == "note" else "review", state
             )
+            if changed:
+                db.execute(
+                    "INSERT OR REPLACE INTO dialog VALUES(1,?)",
+                    (pid if state == "changes" else 0,),
+                )
+        return menu(f"#{pid} · " + (notice if changed else "Кнопка уже неактивна"))
+    if text in FILTER:
+        pending(0)
+        rows = [p for p in queue() if p["state"] == FILTER[text]][:30]
+        if not rows:
+            return menu(text + " · пока пусто")
+        keys = [
+            [
+                dict(
+                    text=f"#{p['id']} · {p['caption'][:35]} · v{p['rev']}",
+                    callback_data=f"view:{p['id']}",
+                )
+            ]
+            for p in rows
+        ]
+        return telegram(
+            "sendMessage",
+            chat_id=recipient,
+            text=text,
+            reply_markup=json.dumps(dict(inline_keyboard=keys)),
+        )
+    if text == INFO:
+        pending(0)
+        rows = queue()
+        status = "включена" if os.getenv("ENABLE_CLAIM") == "1" else "выключена"
+        return menu(
+            "ИИ в деле · очередь\n"
+            + "\n".join(
+                f"{k} · {sum(p['state'] == v for p in rows)}" for k, v in FILTER.items()
+            )
+            + f"\nВыдача на публикацию {status}.\nИмпорт из Dot — ZIP через кнопку."
+        )
+    if text == IMPORT:
+        pending(-1)
+        return menu(
+            "Прикрепите ZIP из Dot до 19 МБ. Внутри — 01.png, 02.png и далее, а также caption.txt."
+        )
+    if text == CANCEL or text.startswith("/start"):
+        pending(0)
+        return menu()
+    pid = pending()
+    if pid == -1 and msg.get("document"):
+        doc = msg["document"]
+        if doc.get("file_size", 99999999) > 19000000 or not doc.get(
+            "file_name", ""
+        ).lower().endswith(".zip"):
+            return menu("Нужен ZIP до 19 МБ.")
+        try:
+            path = telegram("getFile", file_id=doc["file_id"])["file_path"]
+            r = httpx.get(
+                f"https://api.telegram.org/file/bot{TOKEN}/{path}", timeout=45
+            )
+            r.raise_for_status()
+            import_zip(r.content)
+        except HTTPException as e:
+            return menu(
+                "Этот ZIP уже в очереди."
+                if e.status_code == 409
+                else "Не удалось принять выпуск. Проверьте очередь и файлы."
+            )
+        except Exception:
+            return menu("Проверьте архив и повторите загрузку.")
+        pending(0)
+        return
+    if pid > 0 and text:
+        with tx() as db:
+            changed = transition(db, pid, "changes", "changes", feedback=text)
+            db.execute("DELETE FROM dialog WHERE id=1")
+        return menu(
+            f"Правки к #{pid} сохранены." if changed else "Версия уже неактивна."
+        )
+    return menu()
 
 
 if __name__ == "__main__":

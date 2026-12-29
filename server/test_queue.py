@@ -71,7 +71,7 @@ app.handle(
         "message": {
             "from": {"id": 123},
             "chat": {"id": 123},
-            "text": "/edit 1 Шрифт крупнее",
+            "text": "Шрифт крупнее",
         }
     }
 )
@@ -147,3 +147,41 @@ start(123, app.PAIR_CODE)
 start(555, app.PAIR_CODE)
 assert app.owner() == 123
 print("OK: private pairing, no takeover")
+
+import io, json, zipfile
+
+
+def press(text):
+    app.handle(
+        {
+            "message": {
+                "chat": {"id": 123, "type": "private"},
+                "from": {"id": 123},
+                "text": text,
+            }
+        }
+    )
+
+
+press(app.INFO)
+buttons = json.loads(events[-1][1]["reply_markup"])["keyboard"]
+assert [app.REVIEW, app.READY] in buttons
+press(app.IMPORT)
+assert app.pending() == -1
+press(app.CANCEL)
+assert app.pending() == 0
+z = io.BytesIO()
+with zipfile.ZipFile(z, "w") as archive:
+    for i, img in enumerate(imgs, 1):
+        archive.writestr(f"{i:02}.png", img)
+    archive.writestr("caption.txt", "Проверка кнопок")
+pid = app.import_zip(z.getvalue())["id"]
+press(app.REVIEW)
+assert f"view:{pid}" in events[-1][1]["reply_markup"]
+click("view", pid)
+assert f"edit:{pid}" in events[-1][1]["reply_markup"]
+click("edit", pid)
+press("Исправить подзаголовок")
+assert last()["feedback"] == "Исправить подзаголовок"
+assert app.pending() == 0
+print("OK: button menu, ZIP, preview, feedback")
